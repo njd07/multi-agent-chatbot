@@ -2,14 +2,20 @@
 
 import math
 import requests
-from config import OLLAMA_URL, MODEL_NAME
+from config import OLLAMA_URL, MODEL_NAME, DISTRIBUTED, OLLAMA_NODES
 
 
-def get_embedding(text: str) -> list[float]:
-    """Get embedding vector for a text string via Ollama."""
+def get_embedding(text: str, node_url: str = None, node_model: str = None) -> list[float]:
+    """Get embedding vector for a text string via Ollama.
+    Uses the specified node_url or falls back to OLLAMA_URL.
+    """
+    url = node_url if node_url else OLLAMA_URL
+    model = node_model if node_model else MODEL_NAME
+
     resp = requests.post(
-        f"{OLLAMA_URL}/api/embeddings",
-        json={"model": MODEL_NAME, "prompt": text},
+        f"{url}/api/embeddings",
+        json={"model": model, "prompt": text},
+        headers={"ngrok-skip-browser-warning": "true", "User-Agent": "Council/1.0"},
         timeout=30,
     )
     resp.raise_for_status()

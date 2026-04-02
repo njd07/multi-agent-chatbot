@@ -4,8 +4,8 @@
 ---
 
 **Project:** Council — Multi-Agent Evolutionary Debate System  
-**Technology Stack:** Python 3.10+, Ollama (Mistral 7B), FastAPI, WebSocket, Rich CLI  
-**Date:** February 2026
+**Technology Stack:** Python 3.10+, Ollama (Mistral 7B, and other models), FastAPI, WebSocket, Rich CLI  
+**Date:** March 2026
 
 ---
 

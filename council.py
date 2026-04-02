@@ -1,10 +1,16 @@
-"""Core council engine — orchestrates the full evolutionary debate loop."""
+"""Core council engine — orchestrates the full evolutionary debate loop.
+
+Supports both single-node and distributed multi-node execution.
+In distributed mode, ALL phases (generation, evaluation, elimination, mutation)
+are dispatched across OLLAMA_NODES in parallel using ThreadPoolExecutor.
+"""
 
 import re
 import time
 import random
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from agents import Agent, get_default_agents, create_mutant_agent
-from ollama_client import generate_stream, generate_sync
+from ollama_client import generate_stream, generate_sync, get_available_nodes
 from genome_db import save_winner, save_mutant
 from embeddings import (
     get_embedding,
@@ -15,6 +21,10 @@ from embeddings import (
 )
 from scoring import compute_evaluator_weights, weighted_aggregate, get_evaluator_report
 from config import (
+    DISTRIBUTED,
+    OLLAMA_NODES,
+    OLLAMA_URL,
+    MODEL_NAME,
     MAX_TOKENS_GENERATION,
     MAX_TOKENS_EVALUATION,
     MAX_TOKENS_MUTATION,
@@ -30,17 +40,39 @@ class Council:
         self.agents: list[Agent] = get_default_agents()
         self.total_calls: int = 0
         self.eliminated_names: list[str] = []
+        self.active_nodes: list[dict] = []  # populated in distributed mode
+
+    def _get_node_for_agent(self, index: int) -> dict | None:
+        """Get the node assignment for a given agent index (round-robin)."""
+        if not DISTRIBUTED or not self.active_nodes:
+            return None
+        return self.active_nodes[index % len(self.active_nodes)]
+
+    def _get_any_node(self) -> tuple[str | None, str | None]:
+        """Get any available node's url and model for single-shot tasks."""
+        if not DISTRIBUTED or not self.active_nodes:
+            return None, None
+        node = random.choice(self.active_nodes)
+        return node["url"], node["model"]
 
     def run(self, question: str, generations: int = 2):
         """Run the full council process for a question."""
         start_time = time.time()
+
+        # --- Check cluster health in distributed mode ---
+        if DISTRIBUTED:
+            self._check_cluster()
 
         for gen in range(1, generations + 1):
             alive_agents = [a for a in self.agents if a.alive]
 
             # --- PHASE 1: GENERATION ---
             display.phase_header(1, "GENERATION", gen, generations)
-            self._generate_all(question, alive_agents)
+
+            if DISTRIBUTED and self.active_nodes:
+                self._generate_distributed(question, alive_agents)
+            else:
+                self._generate_all(question, alive_agents)
 
             # Show response summaries
             summaries = [
@@ -54,7 +86,11 @@ class Council:
 
             # --- PHASE 2: CROSS-EVALUATION ---
             display.phase_header(2, "CROSS-EVALUATION", gen, generations)
-            self._evaluate_all(question, alive_agents)
+
+            if DISTRIBUTED and self.active_nodes:
+                self._evaluate_distributed(question, alive_agents)
+            else:
+                self._evaluate_all(question, alive_agents)
 
             # --- PHASE 3: TALLY & ELIMINATE ---
             display.phase_header(3, "ELIMINATION", gen, generations)
@@ -97,6 +133,39 @@ class Council:
 
         return final_answer
 
+    def _check_cluster(self):
+        """Validate distributed cluster nodes on startup."""
+        display.show_info("🌐 Distributed mode — checking node health...")
+        node_health = get_available_nodes()
+
+        self.active_nodes = []
+        for h in node_health:
+            status = "✅ ONLINE" if h["online"] else "❌ OFFLINE"
+            models = ", ".join(h.get("models", [])) if h["online"] else h.get("error", "")
+            display.show_info(f"  Node [{h['name']}] {h['url']} — {status} — Models: {models}")
+            if h["online"]:
+                # Find the node config to get its model override
+                node_config = next(
+                    (n for n in OLLAMA_NODES if n["url"] == h["url"]), {}
+                )
+                self.active_nodes.append({
+                    "url": h["url"],
+                    "name": h["name"],
+                    "model": node_config.get("model", MODEL_NAME),
+                })
+
+        if not self.active_nodes:
+            display.show_error("No healthy nodes found! Falling back to local Ollama.")
+            self.active_nodes = []  # will use single-node fallback
+        else:
+            display.show_info(
+                f"🟢 Cluster ready: {len(self.active_nodes)} node(s) active"
+            )
+
+    # ==================================================================
+    # PHASE 1: GENERATION
+    # ==================================================================
+
     def _generate_all(self, question: str, agents: list[Agent]):
         """Generate responses from all alive agents, sequentially with streaming."""
         for agent in agents:
@@ -119,6 +188,62 @@ class Council:
             display.agent_generating_done(agent.name, agent.emoji, agent.response)
             self.total_calls += 1
 
+    def _generate_distributed(self, question: str, agents: list[Agent]):
+        """
+        Generate responses in parallel across distributed nodes.
+        Agents are assigned round-robin to available nodes.
+        """
+        nodes = self.active_nodes
+
+        # Assign agents to nodes (round-robin)
+        assignments = []
+        for i, agent in enumerate(agents):
+            node = nodes[i % len(nodes)]
+            assignments.append((agent, node))
+            display.show_info(
+                f"  📡 {agent.emoji} {agent.name} → [{node['name']}]"
+            )
+
+        # Show a SINGLE status line (not individual spinners!)
+        display.show_info(f"⏳ Generating {len(agents)} responses in parallel across {len(nodes)} node(s)...")
+
+        def generate_on_node(agent: Agent, node: dict) -> tuple[Agent, str]:
+            """Generate a response for one agent on one node."""
+            response = generate_sync(
+                agent.system_prompt,
+                question,
+                MAX_TOKENS_GENERATION,
+                node_url=node["url"],
+                node_model=node["model"],
+            )
+            return agent, response
+
+        # Execute in parallel
+        with ThreadPoolExecutor(max_workers=len(nodes)) as executor:
+            futures = {
+                executor.submit(generate_on_node, agent, node): agent
+                for agent, node in assignments
+            }
+
+            for future in as_completed(futures):
+                try:
+                    agent, response = future.result()
+                    agent.response = response.strip()
+                    # Show completed (no spinner — just a done message)
+                    display.agent_generating_done(agent.name, agent.emoji, agent.response)
+                    self.total_calls += 1
+                except Exception as e:
+                    agent = futures[future]
+                    display.show_error(
+                        f"{agent.emoji} {agent.name} generation failed: {e}"
+                    )
+                    agent.response = "[Generation failed on remote node]"
+                    self.total_calls += 1
+
+    # ==================================================================
+    # PHASE 1.5: EMBEDDING ANALYSIS
+    # ==================================================================
+
     def _embedding_analysis(self, agents: list[Agent]):
         """
         Compute embeddings for all responses, check diversity,
@@ -126,12 +251,18 @@ class Council:
         """
         display.show_info("Computing response embeddings...")
 
-        # Get embeddings
+        # Get embeddings (use first available node for embedding computation)
+        embed_url = None
+        embed_model = None
+        if DISTRIBUTED and self.active_nodes:
+            embed_url = self.active_nodes[0]["url"]
+            embed_model = self.active_nodes[0]["model"]
+
         names = [a.name for a in agents]
         embeddings = []
         for agent in agents:
             try:
-                emb = get_embedding(agent.response)
+                emb = get_embedding(agent.response, node_url=embed_url, node_model=embed_model)
                 embeddings.append(emb)
             except Exception:
                 # If embedding fails, use empty vector (won't match anything)
@@ -164,7 +295,6 @@ class Council:
             # Auto-kill redundant agents (keep the first in each cluster)
             for cluster in clusters:
                 if len(cluster) > 1:
-                    # Keep first, mark others as "redundant" (lower their score later)
                     for redundant_name in cluster[1:]:
                         for agent in agents:
                             if agent.name == redundant_name:
@@ -172,74 +302,149 @@ class Council:
                                     f"⚠️  {agent.emoji} {agent.name} flagged as "
                                     f"redundant (too similar to {cluster[0]})"
                                 )
-                                # Penalize but don't kill — let the vote finish
                                 agent.avg_score -= 1.5
 
+    # ==================================================================
+    # PHASE 2: CROSS-EVALUATION
+    # ==================================================================
+
+    def _build_eval_task(self, evaluator: Agent, agents: list[Agent], question: str):
+        """Build the evaluation prompt for one evaluator. Returns (evaluator, labels, label_to_agent, eval_prompt)."""
+        others = [a for a in agents if a.name != evaluator.name]
+
+        # Randomize order to prevent position bias
+        shuffled = others.copy()
+        random.shuffle(shuffled)
+
+        # Build anonymized answer block
+        labels = []
+        label_to_agent = {}
+        answer_block = ""
+        for idx, other in enumerate(shuffled):
+            label = f"Answer {chr(65 + idx)}"  # A, B, C, D, E
+            labels.append(label)
+            label_to_agent[label] = other
+            answer_block += f"\n{label}:\n{other.response}\n"
+
+        eval_prompt = (
+            f"QUESTION: {question}\n\n"
+            f"Here are {len(others)} answers from different people. "
+            f"Score each answer from 1 to 10 based on quality, accuracy, "
+            f"completeness, and clarity.\n"
+            f"{answer_block}\n"
+            f"Respond ONLY in this exact format, one per line:\n"
+        )
+        for label in labels:
+            eval_prompt += f"{label}: <score>/10\n"
+
+        return evaluator, labels, label_to_agent, eval_prompt
+
+    def _run_single_eval(self, evaluator: Agent, labels: list, label_to_agent: dict,
+                         eval_prompt: str, node_url=None, node_model=None) -> tuple[str, dict]:
+        """Run one evaluator's scoring. Returns (evaluator_name, scores_map)."""
+        raw_eval = generate_sync(
+            evaluator.system_prompt
+            + "\n\nYou are now evaluating other answers. Be fair but rigorous.",
+            eval_prompt,
+            MAX_TOKENS_EVALUATION,
+            node_url=node_url,
+            node_model=node_model,
+        )
+
+        # Parse scores
+        scores_map = {}
+        for label in labels:
+            agent_target = label_to_agent[label]
+            score = self._parse_score(raw_eval, label)
+            if score is not None:
+                scores_map[agent_target.name] = score
+            else:
+                scores_map[agent_target.name] = 5.0
+
+        return evaluator.name, scores_map
+
     def _evaluate_all(self, question: str, agents: list[Agent]):
-        """
-        Each agent evaluates all other agents' responses in one batched call.
-        Answers are shown in randomized, anonymized order per evaluator.
-        Uses Bayesian score aggregation for weighted voting.
-        """
-        # Reset scores
+        """Sequential evaluation (single-node mode)."""
         for a in agents:
             a.scores_received = []
 
-        # Collect all raw scores for Bayesian weighting
-        all_evaluator_scores = {}  # {evaluator_name: {target_name: score}}
+        all_evaluator_scores = {}
 
         for evaluator in agents:
-            others = [a for a in agents if a.name != evaluator.name]
-
-            # Randomize order to prevent position bias
-            shuffled = others.copy()
-            random.shuffle(shuffled)
-
-            # Build anonymized answer block
-            labels = []
-            label_to_agent = {}
-            answer_block = ""
-            for idx, other in enumerate(shuffled):
-                label = f"Answer {chr(65 + idx)}"  # A, B, C, D, E
-                labels.append(label)
-                label_to_agent[label] = other
-                answer_block += f"\n{label}:\n{other.response}\n"
-
-            eval_prompt = (
-                f"QUESTION: {question}\n\n"
-                f"Here are {len(others)} answers from different people. "
-                f"Score each answer from 1 to 10 based on quality, accuracy, "
-                f"completeness, and clarity.\n"
-                f"{answer_block}\n"
-                f"Respond ONLY in this exact format, one per line:\n"
+            evaluator_obj, labels, label_to_agent, eval_prompt = self._build_eval_task(
+                evaluator, agents, question
             )
-            for label in labels:
-                eval_prompt += f"{label}: <score>/10\n"
 
             display.eval_start(evaluator.name, evaluator.emoji)
 
-            raw_eval = generate_sync(
-                evaluator.system_prompt
-                + "\n\nYou are now evaluating other answers. Be fair but rigorous.",
-                eval_prompt,
-                MAX_TOKENS_EVALUATION,
+            name, scores_map = self._run_single_eval(
+                evaluator_obj, labels, label_to_agent, eval_prompt
             )
             self.total_calls += 1
 
-            # Parse scores
-            scores_map = {}
-            for label in labels:
-                agent_target = label_to_agent[label]
-                score = self._parse_score(raw_eval, label)
-                if score is not None:
-                    scores_map[agent_target.name] = score
-                else:
-                    scores_map[agent_target.name] = 5.0
-
-            all_evaluator_scores[evaluator.name] = scores_map
+            all_evaluator_scores[name] = scores_map
             display.eval_done(evaluator.name, evaluator.emoji, scores_map)
 
-        # --- BAYESIAN SCORE AGGREGATION ---
+        self._apply_bayesian_scores(agents, all_evaluator_scores)
+
+    def _evaluate_distributed(self, question: str, agents: list[Agent]):
+        """
+        Distributed evaluation — each evaluator runs on a different node IN PARALLEL.
+        This is the biggest speedup since N evaluators run simultaneously.
+        """
+        for a in agents:
+            a.scores_received = []
+
+        nodes = self.active_nodes
+
+        display.show_info(f"⏳ Running {len(agents)} evaluations in parallel across {len(nodes)} node(s)...")
+
+        # Build all evaluation tasks
+        eval_tasks = []
+        for i, evaluator in enumerate(agents):
+            evaluator_obj, labels, label_to_agent, eval_prompt = self._build_eval_task(
+                evaluator, agents, question
+            )
+            node = nodes[i % len(nodes)]
+            eval_tasks.append((evaluator, evaluator_obj, labels, label_to_agent, eval_prompt, node))
+            display.show_info(f"  📡 {evaluator.emoji} {evaluator.name} evaluating on [{node['name']}]")
+
+        # Show all evaluators starting
+        for evaluator, *_ in eval_tasks:
+            display.eval_start(evaluator.name, evaluator.emoji)
+
+        all_evaluator_scores = {}
+
+        # Run evaluations in parallel
+        def run_eval(task):
+            evaluator, evaluator_obj, labels, label_to_agent, eval_prompt, node = task
+            name, scores_map = self._run_single_eval(
+                evaluator_obj, labels, label_to_agent, eval_prompt,
+                node_url=node["url"], node_model=node["model"],
+            )
+            return evaluator, name, scores_map
+
+        with ThreadPoolExecutor(max_workers=len(nodes)) as executor:
+            futures = {
+                executor.submit(run_eval, task): task[0]
+                for task in eval_tasks
+            }
+
+            for future in as_completed(futures):
+                try:
+                    evaluator, name, scores_map = future.result()
+                    all_evaluator_scores[name] = scores_map
+                    display.eval_done(evaluator.name, evaluator.emoji, scores_map)
+                    self.total_calls += 1
+                except Exception as e:
+                    evaluator = futures[future]
+                    display.show_error(f"{evaluator.emoji} {evaluator.name} evaluation failed: {e}")
+                    self.total_calls += 1
+
+        self._apply_bayesian_scores(agents, all_evaluator_scores)
+
+    def _apply_bayesian_scores(self, agents: list[Agent], all_evaluator_scores: dict):
+        """Apply Bayesian weighted scoring from evaluation results."""
         display.show_info("Computing Bayesian evaluator weights...")
 
         weights = compute_evaluator_weights(all_evaluator_scores)
@@ -254,6 +459,10 @@ class Council:
             bayesian_score = weighted_scores.get(agent.name, 5.0)
             # Add any existing penalty (from embedding dedup)
             agent.avg_score = bayesian_score + min(agent.avg_score, 0)
+
+    # ==================================================================
+    # PHASE 3: ELIMINATION
+    # ==================================================================
 
     def _parse_score(self, raw_text: str, label: str) -> float | None:
         """Extract a numerical score for a given label from the evaluation text."""
@@ -277,7 +486,7 @@ class Council:
         return [(a.emoji, a.name, a.avg_score) for a in sorted_agents]
 
     def _eliminate_lowest(self, agents: list[Agent]) -> Agent | None:
-        """Eliminate the lowest-scoring agent."""
+        """Eliminate the lowest-scoring agent. Uses any available node."""
         if not agents:
             return None
 
@@ -289,18 +498,24 @@ class Council:
             f'"{lowest.response[:200]}"\n\n'
             f"Be specific about what made it poor."
         )
+        node_url, node_model = self._get_any_node()
         reason = generate_sync(
-            "You are a concise analyst.", reason_prompt, 80
+            "You are a concise analyst.", reason_prompt, 80,
+            node_url=node_url, node_model=node_model,
         )
         self.total_calls += 1
 
         display.show_elimination(lowest.name, lowest.emoji, reason)
         return lowest
 
+    # ==================================================================
+    # PHASE 4: MUTATION
+    # ==================================================================
+
     def _mutate(
         self, eliminated: Agent | None, alive_agents: list[Agent], question: str
     ):
-        """Breed a new agent from top performers, avoiding eliminated weaknesses."""
+        """Breed a new agent from top performers. Uses any available node."""
         top2 = sorted(alive_agents, key=lambda a: a.avg_score, reverse=True)[:2]
         top2_alive = [a for a in top2 if a.alive]
 
@@ -332,10 +547,12 @@ class Council:
             f"PROMPT: <the system prompt for this new agent, 2-3 sentences>"
         )
 
+        node_url, node_model = self._get_any_node()
         result = generate_sync(
             "You are an AI personality designer. Be creative and specific.",
             mutation_prompt,
             MAX_TOKENS_MUTATION,
+            node_url=node_url, node_model=node_model,
         )
         self.total_calls += 1
 
@@ -367,6 +584,10 @@ class Council:
 
         return name, prompt
 
+    # ==================================================================
+    # PHASE 5: SYNTHESIS
+    # ==================================================================
+
     def _synthesize(self, question: str, top2: list[Agent]) -> str:
         """Merge the top 2 agents' answers into a final synthesis."""
         synthesis_prompt = (
@@ -380,11 +601,13 @@ class Council:
             f"Just give the best possible answer to the question."
         )
 
+        node_url, node_model = self._get_any_node()
         result = generate_sync(
             "You are an expert synthesizer. Combine the best insights into one "
             "clear, comprehensive answer.",
             synthesis_prompt,
             MAX_TOKENS_SYNTHESIS,
+            node_url=node_url, node_model=node_model,
         )
         self.total_calls += 1
 

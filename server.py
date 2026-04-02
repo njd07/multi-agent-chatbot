@@ -1,7 +1,13 @@
-"""FastAPI server with WebSocket for live council streaming to web frontend."""
+"""FastAPI server with WebSocket for live council streaming to web frontend.
+
+Supports:
+  python server.py            → local only (http://localhost:8000)
+  python server.py --ngrok    → local + public ngrok tunnel
+"""
 
 import asyncio
 import json
+import sys
 import threading
 from pathlib import Path
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -9,7 +15,6 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 
 # Ensure council modules can be imported
-import sys
 sys.path.insert(0, str(Path(__file__).parent))
 
 import display as display_module
@@ -28,6 +33,15 @@ if WEB_DIR.exists():
 async def index():
     """Serve the main page."""
     return FileResponse(str(WEB_DIR / "index.html"))
+
+
+@app.get("/favicon.ico")
+async def favicon():
+    """Serve favicon to prevent browser 404."""
+    favicon_path = WEB_DIR / "favicon.svg"
+    if favicon_path.exists():
+        return FileResponse(str(favicon_path), media_type="image/svg+xml")
+    return FileResponse(str(WEB_DIR / "index.html"))  # fallback
 
 
 def run_council_with_events(question: str, generations: int, event_queue: asyncio.Queue, loop):
@@ -194,7 +208,27 @@ async def websocket_endpoint(ws: WebSocket):
 
 if __name__ == "__main__":
     import uvicorn
+
+    use_ngrok = "--ngrok" in sys.argv
+    port = 8000
+
     print("\n  🧠 Council Web Server starting...")
-    print("  📡 Open: http://localhost:8000")
-    print("  🔗 For public access, use: ngrok http 8000\n")
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    print(f"  📡 Local:  http://localhost:{port}")
+
+    if use_ngrok:
+        try:
+            from pyngrok import ngrok
+
+            # Start ngrok tunnel
+            public_url = ngrok.connect(port, "http")
+            print(f"  🌐 Public: {public_url}")
+            print(f"\n  📋 Share this URL with friends: {public_url}")
+            print("  ⚠️  Anyone with this URL can use your Council (your GPU does the work)\n")
+        except Exception as e:
+            print(f"\n  ❌ ngrok failed: {e}")
+            print("  💡 Run: ngrok config add-authtoken <YOUR_TOKEN>")
+            print("     Get token from: https://dashboard.ngrok.com/get-started/your-authtoken\n")
+    else:
+        print(f"  🔗 For public access, run: python server.py --ngrok\n")
+
+    uvicorn.run(app, host="0.0.0.0", port=port)
